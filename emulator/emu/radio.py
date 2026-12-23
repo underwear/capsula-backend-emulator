@@ -16,7 +16,7 @@ def _load() -> dict:
     global _STATIONS
     if _STATIONS:
         return _STATIONS
-    path = os.environ.get("CAPSULA_RADIO_FILE", "/app/data/radio_stations.json")
+    path = os.environ.get("CAPSULA_RADIO_FILE") or str(Path(__file__).resolve().parent.parent / "data" / "radio_stations.json")
     try:
         _STATIONS = json.loads(Path(path).read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError):

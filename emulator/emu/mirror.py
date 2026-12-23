@@ -26,7 +26,7 @@ from .storage import events, rds
 
 _UPSTREAM = os.environ.get("CAPSULA_MIRROR_UPSTREAM", "")
 _SNI = os.environ.get("CAPSULA_MIRROR_SNI", "vc.go.mail.ru")
-_LOG = os.environ.get("CAPSULA_MIRROR_LOG", "/data/mirror/all.jsonl")
+_LOG = os.environ.get("CAPSULA_MIRROR_LOG") or os.path.join(os.environ.get("CAPSULA_DATA_DIR", "/data"), "mirror", "all.jsonl")
 
 # Флаги без Redis (монолит/локалка): в памяти процесса, сбрасываются рестартом.
 # По умолчанию global=True — как раньше: upstream задан → зеркалим всё.

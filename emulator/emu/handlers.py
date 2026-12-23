@@ -275,7 +275,7 @@ def _broadcast_live(app, device_id: str, wav_body: bytes) -> None:
 async def _flowmode_tick(request, s: dict, body: bytes, pid: str) -> None:
     """Пишем WAV на диск + периодическая Vosk-транскрипция."""
     import os as _os
-    rec_dir = "/data/recordings"
+    rec_dir = _os.path.join(_os.environ.get("CAPSULA_DATA_DIR", "/data"), "recordings")
     _os.makedirs(rec_dir, exist_ok=True)
     f = s.get("flow_pcm_path")
     if not f:
@@ -1011,7 +1011,7 @@ code{{background:#222;padding:2px 6px;border-radius:4px}}</style>
 async def admin_recordings(request):
     """GET /admin/recordings — список записанных flowmode-сессий."""
     import os as _os
-    rec_dir = "/data/recordings"
+    rec_dir = _os.path.join(_os.environ.get("CAPSULA_DATA_DIR", "/data"), "recordings")
     files = []
     if _os.path.isdir(rec_dir):
         for name in sorted(_os.listdir(rec_dir)):
@@ -1069,7 +1069,7 @@ async def admin_mirror(request):
 
 async def admin_mirror_log(request):
     """GET /admin/mirror/log?n=50 — последние n записей proxy-журнала (jsonl)."""
-    path = os.environ.get("CAPSULA_MIRROR_LOG", "/data/mirror/all.jsonl")
+    path = os.environ.get("CAPSULA_MIRROR_LOG", os.path.join(os.environ.get("CAPSULA_DATA_DIR", "/data"), "mirror", "all.jsonl"))
     n = int(request.query.get("n", "50") or 50)
     lines = []
     try:
