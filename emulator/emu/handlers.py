@@ -447,6 +447,45 @@ async def _ws_push_commands(ws, cmds: list[dict]) -> None:
     await ws.send_bytes(header + body)
 
 
+def _purl_ip_ok(ip: str) -> bool:
+    import ipaddress
+    try:
+        return ipaddress.ip_address(ip.split("%")[0]).is_global
+    except ValueError:
+        return False
+
+
+def _purl_check_literal(url: str) -> None:
+    """Хост-IP в URL резолвер aiohttp не видит — проверяем сами."""
+    import ipaddress
+    from yarl import URL
+    host = (URL(url).host or "").strip("[]")
+    try:
+        ipaddress.ip_address(host.split("%")[0])
+    except ValueError:
+        return  # имя — проверит _PublicOnlyResolver
+    if not _purl_ip_ok(host):
+        raise ValueError(f"non-public address {host}")
+
+
+class _PublicOnlyResolver:
+    """Резолвер для /purl: отбрасывает приватные, loopback, link-local и т.п. адреса,
+    чтобы через прокси радио нельзя было ходить в локальную сеть сервера."""
+
+    def __init__(self):
+        from aiohttp.resolver import DefaultResolver
+        self._r = DefaultResolver()
+
+    async def resolve(self, host, port=0, family=0):
+        res = [a for a in await self._r.resolve(host, port, family) if _purl_ip_ok(a["host"])]
+        if not res:
+            raise OSError(f"{host}: no public address")
+        return res
+
+    async def close(self):
+        await self._r.close()
+
+
 async def purl(request):
     """GET /purl?url=X&device_id=&ttl=&p=&sign=  — transparent HTTP→HTTPS proxy.
 
@@ -456,17 +495,35 @@ async def purl(request):
     Icy-headers Shoutcast пробрасываем, тип ответа `audio/mpeg`.
     """
     import aiohttp as _ah
+    from yarl import URL
     target = request.query.get("url", "")
     if not target.startswith(("http://", "https://")):
         return web.Response(status=400, text="bad url")
     log.info("   purl -> %s", target[:80])
 
     timeout = _ah.ClientTimeout(total=None, connect=10, sock_read=30)
+    upstream = _ah.ClientSession(
+        timeout=timeout,
+        connector=_ah.TCPConnector(resolver=_PublicOnlyResolver()))
     try:
-        upstream = _ah.ClientSession(timeout=timeout)
-        up_resp = await upstream.get(target, allow_redirects=True)
+        # редиректы вручную: на каждом шаге — только публичные адреса
+        for _ in range(6):
+            _purl_check_literal(target)
+            up_resp = await upstream.get(target, allow_redirects=False)
+            if up_resp.status in (301, 302, 303, 307, 308) and up_resp.headers.get("Location"):
+                nxt = str(up_resp.url.join(URL(up_resp.headers["Location"])))
+                up_resp.release()
+                if not nxt.startswith(("http://", "https://")):
+                    raise ValueError("bad redirect")
+                target = nxt
+                continue
+            break
+        else:
+            raise ValueError("too many redirects")
     except Exception as e:  # noqa: BLE001
-        return web.Response(status=502, text=f"upstream: {e}")
+        await upstream.close()
+        log.info("   purl blocked/failed: %s", e)
+        return web.Response(status=502, text="upstream error")
 
     # пробрасываем аудио-тип и ICY-метаданные
     hdrs: dict[str, str] = {}
