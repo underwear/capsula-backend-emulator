@@ -789,7 +789,27 @@ async def device_timezone(request):
     Из прошивки (timezone_helpers.c): парсит либо TZif-бинарник, либо POSIX TZ
     (`M%hu.%hu.%hu` → `MSK-3`). JSON здесь не подходит.
     """
-    return web.Response(text="MSK-3", content_type="text/plain")
+    return web.Response(text=_posix_tz(request.app["cfg"].timezone), content_type="text/plain")
+
+
+def _posix_tz(name: str) -> str:
+    """IANA-имя (Europe/Madrid) → POSIX TZ (CET-1CEST,M3.5.0,M10.5.0/3).
+
+    Берём футер TZif v2+ из системной базы zoneinfo — там ровно эта строка.
+    Не нашли (нет tzdata, кривое имя) — MSK-3, как было."""
+    import re as _re
+    from pathlib import Path as _P
+    if name and _re.fullmatch(r"[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+)*", name):
+        for base in ("/usr/share/zoneinfo", "/var/db/timezone/zoneinfo"):
+            try:
+                data = (_P(base) / name).read_bytes()
+            except OSError:
+                continue
+            if data.startswith(b"TZif") and data.endswith(b"\n"):
+                footer = data.rstrip(b"\n").rsplit(b"\n", 1)[-1].decode("ascii", "replace")
+                if footer and data[4:5] in (b"2", b"3", b"4"):
+                    return footer
+    return "MSK-3"
 
 
 async def content_privacy(request):
@@ -915,6 +935,29 @@ def _decode_body(raw: bytes) -> str:
     return raw.decode("utf-8", "replace")
 
 
+async def _deliver_now(app, dev_id: str) -> bool:
+    """Без Redis нет pub/sub → cmdq-listener молчит. Тогда сами сливаем очередь
+    в живой /connect этого процесса. Нет сокета — команды ждут phrase/commands."""
+    from .storage import rds
+    if rds.enabled():
+        return False  # доставит _cmdq_listener по publish
+    ws = app["ws_devices"].get(dev_id)
+    if ws is None or ws.closed:
+        return False
+    cmds = await app["cmdq"].drain(dev_id)
+    if not cmds:
+        return False
+    try:
+        await _ws_push_commands(ws, cmds)
+    except Exception as e:  # noqa: BLE001
+        log.info("   push WS failed dev=%s: %s", dev_id[-10:], e)
+        for c in cmds:
+            await app["cmdq"].push(dev_id, c)
+        return False
+    log.info("   push WS dev=%s commands=%s", dev_id[-10:], [c.get("type") for c in cmds])
+    return True
+
+
 async def admin_say(request):
     """POST /admin/say?device_id=..&text=.. — поставить в очередь озвучку.
 
@@ -926,7 +969,9 @@ async def admin_say(request):
         raise _ApiError(4002, "text is required", 400)
     cmd = await _make_tts_command(request, text)
     await request.app["cmdq"].push(dev_id, cmd)
-    return ok({"queued": "tts", "pending": await request.app["cmdq"].pending(dev_id)}, request=request)
+    pushed = await _deliver_now(request.app, dev_id)
+    return ok({"queued": "tts", "pushed": pushed,
+               "pending": await request.app["cmdq"].pending(dev_id)}, request=request)
 
 
 async def admin_command(request):
@@ -945,8 +990,10 @@ async def admin_command(request):
     # Так работает и из отдельной админки, без in-process доступа к ws_devices.
     await request.app["cmdq"].push(dev_id, cmd)
     await events.log_event("command", device_id=dev_id, type=cmd.get("type"), via="admin")
-    log.info("   admin push device=%s command=%s (queued+published)", dev_id[-10:], cmd.get("type"))
-    return ok({"queued": cmd, "pending": await request.app["cmdq"].pending(dev_id)}, request=request)
+    pushed = await _deliver_now(request.app, dev_id)
+    log.info("   admin push device=%s command=%s (queued, pushed=%s)", dev_id[-10:], cmd.get("type"), pushed)
+    return ok({"queued": cmd, "pushed": pushed,
+               "pending": await request.app["cmdq"].pending(dev_id)}, request=request)
 
 
 async def admin_history(request):
